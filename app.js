@@ -94,6 +94,8 @@
     reimbursementExpanded: {},     // "<employeeId>|todo|done" -> true when that claimant's claim list is open
     adminSettingsDraft: null,      // {id, full, modules:{key:true}, digest, reminder} while an admin's access panel is open on User Access
     editingInvoiceRate: false,
+    editingInvoiceDate: false,     // true while the Annual Invoice date picker is open
+    annualInvoiceDate: null,       // 'YYYY-MM-DD' custom invoice date for the NEXT Annual Invoice; null = default for the selected benefit year (2 Jan of the following year)
     editingClientName: false,
     editingBenefitYearStart: false,
     reportViewMode: 'benefit', // 'benefit' (default) | 'calendar' - Monthly Utilisation Report period picker
@@ -308,6 +310,20 @@
     var mm = String(dt.getMonth()+1); if(mm.length<2) mm='0'+mm;
     var dd = String(dt.getDate()); if(dd.length<2) dd='0'+dd;
     return dt.getFullYear()+'-'+mm+'-'+dd;
+  }
+  // The date printed on an Annual Invoice: a date picked by the admin if any,
+  // otherwise the default for that benefit year (2 days after the benefit year
+  // ends, i.e. 2 Jan of the following year). Once issued, the chosen date is
+  // kept in the snapshot (older invoices fall back to the issue date).
+  function defaultAnnualInvoiceDate(year){
+    return addDaysToDateStr(benefitYearBounds(year).endStr, 2);
+  }
+  function annualInvoiceDateStr(row, year){
+    if(row){
+      if(row.snapshot_json && row.snapshot_json.invoiceDate) return row.snapshot_json.invoiceDate;
+      return localDateStr(row.issued_at);
+    }
+    return STATE.annualInvoiceDate || defaultAnnualInvoiceDate(year);
   }
   function fmtDateDMY(dateStr){
     var dt = new Date(dateStr+'T00:00:00');
@@ -1242,6 +1258,7 @@
     // with no successor yet, this new one is presumed to be its correction.
     var precedingVoided = findUnsupersededVoid(STATE.annualInvoices, function(a){ return a.year===year; });
     var inv = applyAnnualWaivers(computeAnnualInvoice(year));
+    inv.invoiceDate = annualInvoiceDateStr(null, year);
     return nextInvoiceNumber().then(function(invoiceNumber){
       var row = {
         invoice_number: invoiceNumber, year: year, status:'issued', issued_by: STATE.session.user.id,
@@ -1267,8 +1284,9 @@
         if(res.error || !res.data || !res.data[0]){ showToast('Could not issue Annual Invoice: '+(res.error&&res.error.message), 'error'); throw res.error; }
         var savedRow = res.data[0];
         STATE.annualWaivers = {};
+        STATE.annualInvoiceDate = null; STATE.editingInvoiceDate = false;
         showToast('Annual Invoice '+invoiceNumber+' issued.'+(precedingVoided?(' Supersedes '+precedingVoided.invoice_number+'.'):''), 'success');
-        exportInvoicePDF({inv: savedRow.snapshot_json, year: year, invoiceNumber: invoiceNumber, invoiceDate: fmtDateDMY(localDateStr(savedRow.issued_at)), preview:false, supersedesNumber: precedingVoided?precedingVoided.invoice_number:null});
+        exportInvoicePDF({inv: savedRow.snapshot_json, year: year, invoiceNumber: invoiceNumber, invoiceDate: fmtDateDMY(annualInvoiceDateStr(savedRow)), preview:false, supersedesNumber: precedingVoided?precedingVoided.invoice_number:null});
         return loadAppData();
       });
     }).then(function(){ render(); });
@@ -2399,7 +2417,12 @@
     var isIssuedView = !!(issuedAnnual && issuedAnnual.snapshot_json);
     var inv = isIssuedView ? issuedAnnual.snapshot_json : applyAnnualWaivers(computeAnnualInvoice(year));
     // Preview: today. Issued: the day it was issued.
-    var invoiceDate = fmtDateDMY(localDateStr(isIssuedView ? issuedAnnual.issued_at : null));
+    var invoiceDateStr = annualInvoiceDateStr(isIssuedView ? issuedAnnual : null, year);
+    var invoiceDate = fmtDateDMY(invoiceDateStr);
+    var invoiceDateCell = isIssuedView ? invoiceDate
+      : (STATE.editingInvoiceDate
+        ? '<input type="date" id="invoice-date-input" style="width:150px" value="'+invoiceDateStr+'"/> <button class="btn btn-sm btn-primary" data-action="save-invoice-date">Save</button> <button class="link-btn" data-action="today-invoice-date">Use today</button> <button class="link-btn" data-action="reset-invoice-date">Reset to default</button>'
+        : invoiceDate+(STATE.annualInvoiceDate?' <span class="tiny muted">(custom)</span>':'')+' <button class="link-btn" data-action="edit-invoice-date">Edit</button>');
     var invoiceNoLabel = isIssuedView ? ('Invoice No: '+escapeHtml(issuedAnnual.invoice_number)+' (issued '+fmtDateDMY(localDateStr(issuedAnnual.issued_at))+')') : 'Invoice No: assigned on Issue';
 
     var rateCell = isIssuedView ? '<span class="muted">Rate used: '+fmtMoney(inv.rate)+' / head / year</span>'
@@ -2438,7 +2461,7 @@
           actionButtons+
         '</div>'+
       '</div>'+
-      '<div class="report-summary" style="margin-bottom:16px;">Period: '+fmtDateDMY(bounds.startStr)+' - '+fmtDateDMY(bounds.endStr)+' &middot; Invoice date '+invoiceDate+' &middot; '+invoiceNoLabel+' &middot; '+rateCell+
+      '<div class="report-summary" style="margin-bottom:16px;">Period: '+fmtDateDMY(bounds.startStr)+' - '+fmtDateDMY(bounds.endStr)+' &middot; Invoice date '+invoiceDateCell+' &middot; '+invoiceNoLabel+' &middot; '+rateCell+
         (isIssuedView?'':' <span class="tiny muted">&middot; Preview only - nothing is saved until you Issue</span>')+
         (precedingVoidedAnnual ? (' <span class="tiny" style="color:var(--accent-dark);">&middot; Issuing now will supersede voided invoice '+escapeHtml(precedingVoidedAnnual.invoice_number)+'</span>') : '')+
       '</div>'+
@@ -2881,7 +2904,7 @@
       var annNumberCell = escapeHtml(inv.invoice_number)+(annSupersedesRow ? '<div class="tiny muted">supersedes '+escapeHtml(annSupersedesRow.invoice_number)+'</div>' : '');
       // Headcount charges settle through next year's True-Up regardless of
       // when they're paid, so the Annual Invoice never shows a Paid toggle.
-      return '<tr><td>'+annNumberCell+'</td><td>Annual Invoice ('+inv.year+')</td><td>'+fmtDateDMY(localDateStr(inv.issued_at))+'</td><td>&mdash;</td><td>'+fmtMoney(inv.invoice_payable_amount)+'</td><td>'+statusHtml+'</td><td><span class="tiny muted">N/A</span></td>'+
+      return '<tr><td>'+annNumberCell+'</td><td>Annual Invoice ('+inv.year+')</td><td>'+fmtDateDMY(annualInvoiceDateStr(inv))+'</td><td>&mdash;</td><td>'+fmtMoney(inv.invoice_payable_amount)+'</td><td>'+statusHtml+'</td><td><span class="tiny muted">N/A</span></td>'+
         '<td><button class="link-btn tiny" data-action="download-annual-invoice" data-id="'+inv.id+'">Download</button> '+voidBtn+'</td></tr>'+
         ((STATE.voidingInvoice && STATE.voidingInvoice.type==='annual' && STATE.voidingInvoice.id===inv.id) ? '<tr><td colspan="8">'+renderVoidPanel()+'</td></tr>' : '');
     }).join('');
@@ -4515,6 +4538,16 @@
         render(); return Promise.resolve();
       case 'edit-invoice-rate': STATE.editingInvoiceRate=true; render(); return Promise.resolve();
       case 'save-invoice-rate': return saveInvoiceRate();
+      case 'edit-invoice-date': STATE.editingInvoiceDate=true; render(); return Promise.resolve();
+      case 'reset-invoice-date': STATE.annualInvoiceDate=null; STATE.editingInvoiceDate=false; render(); return Promise.resolve();
+      case 'today-invoice-date': STATE.annualInvoiceDate = localDateStr(); STATE.editingInvoiceDate=false; render(); return Promise.resolve();
+      case 'save-invoice-date': {
+        var dIn = document.getElementById('invoice-date-input');
+        var dVal = dIn ? dIn.value : '';
+        if(!/^\d{4}-\d{2}-\d{2}$/.test(dVal) || isNaN(new Date(dVal+'T00:00:00'))){ showToast('Please pick a valid invoice date.', 'error'); return Promise.resolve(); }
+        STATE.annualInvoiceDate = (dVal===defaultAnnualInvoiceDate(getSelectedInvoiceYear())) ? null : dVal;
+        STATE.editingInvoiceDate = false; render(); return Promise.resolve();
+      }
       case 'edit-client-name': STATE.editingClientName=true; render(); return Promise.resolve();
       case 'save-client-name': return saveClientName();
       case 'edit-benefit-year-start': STATE.editingBenefitYearStart=true; render(); return Promise.resolve();
@@ -4540,14 +4573,14 @@
       case 'preview-annual-invoice': {
         var pyear = getSelectedInvoiceYear();
         var pPrecedingVoided = findUnsupersededVoid(STATE.annualInvoices, function(a){ return a.year===pyear; });
-        exportInvoicePDF({inv: applyAnnualWaivers(computeAnnualInvoice(pyear)), year: pyear, invoiceDate: fmtDateDMY(localDateStr()), preview:true, supersedesNumber: pPrecedingVoided?pPrecedingVoided.invoice_number:null});
+        exportInvoicePDF({inv: applyAnnualWaivers(computeAnnualInvoice(pyear)), year: pyear, invoiceDate: fmtDateDMY(annualInvoiceDateStr(null, pyear)), preview:true, supersedesNumber: pPrecedingVoided?pPrecedingVoided.invoice_number:null});
         return Promise.resolve();
       }
       case 'issue-annual-invoice': return issueAnnualInvoice();
       case 'download-annual-invoice': {
         var annRow = STATE.annualInvoices.filter(function(a){ return a.id===id; })[0];
         var annSupersedesRow = annRow && annRow.supersedes_invoice_id ? STATE.annualInvoices.filter(function(a){ return a.id===annRow.supersedes_invoice_id; })[0] : null;
-        if(annRow) exportInvoicePDF({inv: annRow.snapshot_json, year: annRow.year, invoiceNumber: annRow.invoice_number, invoiceDate: fmtDateDMY(localDateStr(annRow.issued_at)), preview:false, supersedesNumber: annSupersedesRow?annSupersedesRow.invoice_number:null});
+        if(annRow) exportInvoicePDF({inv: annRow.snapshot_json, year: annRow.year, invoiceNumber: annRow.invoice_number, invoiceDate: fmtDateDMY(annualInvoiceDateStr(annRow)), preview:false, supersedesNumber: annSupersedesRow?annSupersedesRow.invoice_number:null});
         return Promise.resolve();
       }
       case 'toggle-waiver-editor': STATE.editingWaiverLine = (STATE.editingWaiverLine===btn.dataset.line ? null : btn.dataset.line); render(); return Promise.resolve();
@@ -4674,7 +4707,7 @@
         if(target.checked && rcy){ reimbursementRowsFor(rbd[rcy]).todo.forEach(function(r){ STATE.reimbursementChecked[r.empId] = true; }); }
         STATE.reimbursementConfirming = false; render(); return Promise.resolve();
       }
-      case 'set-invoice-year': STATE.invoiceYear = parseInt(target.value,10); STATE.annualWaivers = {}; STATE.editingWaiverLine = null; render(); return Promise.resolve();
+      case 'set-invoice-year': STATE.invoiceYear = parseInt(target.value,10); STATE.annualWaivers = {}; STATE.annualInvoiceDate = null; STATE.editingInvoiceDate = false; STATE.editingWaiverLine = null; render(); return Promise.resolve();
       case 'toggle-entitlement-check': { var selC = getEntitlementSelection(target.dataset.key); selC.checked = target.checked; render(); return Promise.resolve(); }
       case 'toggle-entitlement-prorate': { var selP = getEntitlementSelection(target.dataset.key); selP.prorate = target.checked; selP.prorateManual = true; render(); return Promise.resolve(); }
       case 'set-entitlement-date-from': STATE.entitlementDateFrom = target.value || null; render(); return Promise.resolve();
