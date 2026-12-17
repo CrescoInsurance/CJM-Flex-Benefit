@@ -299,6 +299,16 @@
     var mo = Number(dateStr.slice(5,7));
     return ((mo - m + 12) % 12) + 1;
   }
+  // Invoice dates follow the day the invoice is generated (Singapore / the
+  // browser's local day), not a fixed 2 Jan. Local-day helpers, so an invoice
+  // issued early morning SGT is not dated the previous day (UTC).
+  function localDateStr(d){
+    var dt = d ? new Date(d) : new Date();
+    if(isNaN(dt)) dt = new Date();
+    var mm = String(dt.getMonth()+1); if(mm.length<2) mm='0'+mm;
+    var dd = String(dt.getDate()); if(dd.length<2) dd='0'+dd;
+    return dt.getFullYear()+'-'+mm+'-'+dd;
+  }
   function fmtDateDMY(dateStr){
     var dt = new Date(dateStr+'T00:00:00');
     return dt.getDate()+' '+REPORT_MONTH_NAMES[dt.getMonth()].slice(0,3)+' '+dt.getFullYear();
@@ -1258,7 +1268,7 @@
         var savedRow = res.data[0];
         STATE.annualWaivers = {};
         showToast('Annual Invoice '+invoiceNumber+' issued.'+(precedingVoided?(' Supersedes '+precedingVoided.invoice_number+'.'):''), 'success');
-        exportInvoicePDF({inv: savedRow.snapshot_json, year: year, invoiceNumber: invoiceNumber, invoiceDate: '2 Jan '+(year+1), preview:false, supersedesNumber: precedingVoided?precedingVoided.invoice_number:null});
+        exportInvoicePDF({inv: savedRow.snapshot_json, year: year, invoiceNumber: invoiceNumber, invoiceDate: fmtDateDMY(localDateStr(savedRow.issued_at)), preview:false, supersedesNumber: precedingVoided?precedingVoided.invoice_number:null});
         return loadAppData();
       });
     }).then(function(){ render(); });
@@ -2388,8 +2398,9 @@
     var issuedAnnual = STATE.annualInvoices.filter(function(a){ return a.year===year && a.status==='issued'; })[0];
     var isIssuedView = !!(issuedAnnual && issuedAnnual.snapshot_json);
     var inv = isIssuedView ? issuedAnnual.snapshot_json : applyAnnualWaivers(computeAnnualInvoice(year));
-    var invoiceDate = fmtDateDMY(addDaysToDateStr(bounds.endStr, 2));
-    var invoiceNoLabel = isIssuedView ? ('Invoice No: '+escapeHtml(issuedAnnual.invoice_number)+' (issued '+fmtDate(issuedAnnual.issued_at.slice(0,10))+')') : 'Invoice No: assigned on Issue';
+    // Preview: today. Issued: the day it was issued.
+    var invoiceDate = fmtDateDMY(localDateStr(isIssuedView ? issuedAnnual.issued_at : null));
+    var invoiceNoLabel = isIssuedView ? ('Invoice No: '+escapeHtml(issuedAnnual.invoice_number)+' (issued '+fmtDateDMY(localDateStr(issuedAnnual.issued_at))+')') : 'Invoice No: assigned on Issue';
 
     var rateCell = isIssuedView ? '<span class="muted">Rate used: '+fmtMoney(inv.rate)+' / head / year</span>'
       : (STATE.editingInvoiceRate
@@ -2870,7 +2881,7 @@
       var annNumberCell = escapeHtml(inv.invoice_number)+(annSupersedesRow ? '<div class="tiny muted">supersedes '+escapeHtml(annSupersedesRow.invoice_number)+'</div>' : '');
       // Headcount charges settle through next year's True-Up regardless of
       // when they're paid, so the Annual Invoice never shows a Paid toggle.
-      return '<tr><td>'+annNumberCell+'</td><td>Annual Invoice ('+inv.year+')</td><td>'+fmtDate((inv.issued_at||'').slice(0,10))+'</td><td>&mdash;</td><td>'+fmtMoney(inv.invoice_payable_amount)+'</td><td>'+statusHtml+'</td><td><span class="tiny muted">N/A</span></td>'+
+      return '<tr><td>'+annNumberCell+'</td><td>Annual Invoice ('+inv.year+')</td><td>'+fmtDateDMY(localDateStr(inv.issued_at))+'</td><td>&mdash;</td><td>'+fmtMoney(inv.invoice_payable_amount)+'</td><td>'+statusHtml+'</td><td><span class="tiny muted">N/A</span></td>'+
         '<td><button class="link-btn tiny" data-action="download-annual-invoice" data-id="'+inv.id+'">Download</button> '+voidBtn+'</td></tr>'+
         ((STATE.voidingInvoice && STATE.voidingInvoice.type==='annual' && STATE.voidingInvoice.id===inv.id) ? '<tr><td colspan="8">'+renderVoidPanel()+'</td></tr>' : '');
     }).join('');
@@ -4529,14 +4540,14 @@
       case 'preview-annual-invoice': {
         var pyear = getSelectedInvoiceYear();
         var pPrecedingVoided = findUnsupersededVoid(STATE.annualInvoices, function(a){ return a.year===pyear; });
-        exportInvoicePDF({inv: applyAnnualWaivers(computeAnnualInvoice(pyear)), year: pyear, invoiceDate: '2 Jan '+(pyear+1), preview:true, supersedesNumber: pPrecedingVoided?pPrecedingVoided.invoice_number:null});
+        exportInvoicePDF({inv: applyAnnualWaivers(computeAnnualInvoice(pyear)), year: pyear, invoiceDate: fmtDateDMY(localDateStr()), preview:true, supersedesNumber: pPrecedingVoided?pPrecedingVoided.invoice_number:null});
         return Promise.resolve();
       }
       case 'issue-annual-invoice': return issueAnnualInvoice();
       case 'download-annual-invoice': {
         var annRow = STATE.annualInvoices.filter(function(a){ return a.id===id; })[0];
         var annSupersedesRow = annRow && annRow.supersedes_invoice_id ? STATE.annualInvoices.filter(function(a){ return a.id===annRow.supersedes_invoice_id; })[0] : null;
-        if(annRow) exportInvoicePDF({inv: annRow.snapshot_json, year: annRow.year, invoiceNumber: annRow.invoice_number, invoiceDate:'2 Jan '+(annRow.year+1), preview:false, supersedesNumber: annSupersedesRow?annSupersedesRow.invoice_number:null});
+        if(annRow) exportInvoicePDF({inv: annRow.snapshot_json, year: annRow.year, invoiceNumber: annRow.invoice_number, invoiceDate: fmtDateDMY(localDateStr(annRow.issued_at)), preview:false, supersedesNumber: annSupersedesRow?annSupersedesRow.invoice_number:null});
         return Promise.resolve();
       }
       case 'toggle-waiver-editor': STATE.editingWaiverLine = (STATE.editingWaiverLine===btn.dataset.line ? null : btn.dataset.line); render(); return Promise.resolve();
