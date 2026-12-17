@@ -40,6 +40,11 @@
   // Cresco's own corporate colour (RGB) - stays the same for every client, used
   // only on the Cresco-branded annual invoice (alongside CRESCO_LOGO_DATA_URI).
   var CRESCO_COLOR_RGB = [255,9,46]; // sampled from the Cresco logo
+  // EDIT PER CLIENT: true = this client's Annual Invoice bills the FULL entitlement
+  // for the coming benefit year (everyone's annual allocation, in advance) plus the
+  // headcount charge, with NO credit note - unutilised benefit and headcount
+  // reductions are never deducted. false = the original credit-note behaviour.
+  var ANNUAL_INVOICE_NO_CREDIT = true;
 
   /* =========================================================
      STATE
@@ -475,6 +480,9 @@
 
   /* =========================================================
      ANNUAL INVOICE (Headcount Adjustment + Unutilised Credit Note)
+     NOTE: when ANNUAL_INVOICE_NO_CREDIT is true (CJM) there is no credit
+     note at all - the invoice bills next year's full entitlement + headcount
+     charge, and the headcount adjustment can only ever add a charge.
      Principle: adjustment = (headcount at benefit-year end - headcount at
      benefit-year start) / 2, charged (or credited if negative) at the
      configured rate per head per year.
@@ -1050,6 +1058,7 @@
     var headcountDelta = endHeadcount - startHeadcount;
     var adjustmentUnits = headcountDelta/2;
     var adjustmentAmount = adjustmentUnits * rate;
+    if(ANNUAL_INVOICE_NO_CREDIT) adjustmentAmount = Math.max(adjustmentAmount, 0);
     var additionalCharge = Math.max(adjustmentAmount, 0);
     var headcountCredit = Math.max(-adjustmentAmount, 0);
 
@@ -1097,7 +1106,7 @@
     }).sort(function(a,b){ return b.unutilized-a.unutilized; });
     var totalUnutilized = unutilizedByEmployee.reduce(function(s,e){ return s+e.unutilized; }, 0);
 
-    var creditNoteAmount = totalUnutilized + headcountCredit;
+    var creditNoteAmount = ANNUAL_INVOICE_NO_CREDIT ? 0 : (totalUnutilized + headcountCredit);
     var netAmount = additionalCharge - creditNoteAmount;
 
     // Base Headcount Charge: the invoice also needs to bill for the upcoming
@@ -1118,11 +1127,16 @@
     // is already folded into totalHeadcountCharge via the signed
     // adjustmentAmount, so subtracting creditNoteAmount too would apply
     // that same credit twice.
-    var invoicePayableAmount = totalEntitlementPool + totalHeadcountCharge - totalUnutilized;
-
     var newYearHeadcountList = STATE.profiles.filter(function(p){ return employedAt(p, newYearStr); })
       .map(function(p){ return {name:p.name, allocation:Number(p.annual_allocation)||0}; })
       .sort(function(a,b){ return a.name.localeCompare(b.name); });
+    // No-credit clients are billed everyone's full annual allocation for the
+    // coming benefit year (as at its start date) instead of netting off
+    // unutilised benefit from the year just closed.
+    var nextYearEntitlement = newYearHeadcountList.reduce(function(s,e){ return s+e.allocation; }, 0);
+    var invoicePayableAmount = ANNUAL_INVOICE_NO_CREDIT
+      ? (nextYearEntitlement + totalHeadcountCharge)
+      : (totalEntitlementPool + totalHeadcountCharge - totalUnutilized);
 
     // Supporting lists so the headcount adjustment can be audited: who counted
     // as headcount at the start of the year, and who joined or was terminated
@@ -1160,6 +1174,7 @@
       creditNoteAmount:creditNoteAmount, netAmount:netAmount, invoicePayableAmount:invoicePayableAmount,
       newYearHeadcount:newYearHeadcount, baseHeadcountCharge:baseHeadcountCharge, totalHeadcountCharge:totalHeadcountCharge,
       newYearHeadcountList:newYearHeadcountList,
+      nextYearEntitlement:nextYearEntitlement, noCredit:!!ANNUAL_INVOICE_NO_CREDIT,
       startHeadcountList:startHeadcountList, newJoinersList:newJoinersList, terminationsList:terminationsList
     };
   }
@@ -1176,12 +1191,15 @@
     var baseWaiver = w.baseHeadcountCharge || {status:'normal'};
     var finalAdjustment = adjWaiver.status==='waived' ? 0 : (adjWaiver.status==='custom' && adjWaiver.amount!=null ? Number(adjWaiver.amount) : inv.adjustmentAmount);
     var finalBase = baseWaiver.status==='waived' ? 0 : (baseWaiver.status==='custom' && baseWaiver.amount!=null ? Number(baseWaiver.amount) : inv.baseHeadcountCharge);
+    if(inv.noCredit) finalAdjustment = Math.max(finalAdjustment, 0);
     var finalAdditionalCharge = Math.max(finalAdjustment, 0);
     var finalHeadcountCredit = Math.max(-finalAdjustment, 0);
     var finalTotalHeadcountCharge = finalBase + finalAdjustment;
-    var finalCreditNote = inv.totalUnutilized + finalHeadcountCredit;
+    var finalCreditNote = inv.noCredit ? 0 : (inv.totalUnutilized + finalHeadcountCredit);
     var finalNetAmount = finalAdditionalCharge - finalCreditNote;
-    var finalInvoicePayable = inv.totalEntitlementPool + finalTotalHeadcountCharge - inv.totalUnutilized;
+    var finalInvoicePayable = inv.noCredit
+      ? (inv.nextYearEntitlement + finalTotalHeadcountCharge)
+      : (inv.totalEntitlementPool + finalTotalHeadcountCharge - inv.totalUnutilized);
     var out = {};
     for(var k in inv){ out[k]=inv[k]; }
     out.calculatedAdjustmentAmount = inv.adjustmentAmount;
@@ -1228,7 +1246,7 @@
         base_headcount_waived_reason: (inv.baseWaiver && inv.baseWaiver.status!=='normal') ? inv.baseWaiver.reason : null,
         base_headcount_override: (inv.baseWaiver && inv.baseWaiver.status==='custom') ? inv.baseWaiver.amount : null,
         total_headcount_charge: inv.totalHeadcountCharge,
-        total_entitlement_pool: inv.totalEntitlementPool,
+        total_entitlement_pool: inv.noCredit ? inv.nextYearEntitlement : inv.totalEntitlementPool,
         total_unutilized: inv.totalUnutilized,
         credit_note_amount: inv.creditNoteAmount,
         net_amount: inv.netAmount,
@@ -2390,6 +2408,15 @@
 
     var voidPanel = (STATE.voidingInvoice && STATE.voidingInvoice.type==='annual' && STATE.voidingInvoice.id===(issuedAnnual&&issuedAnnual.id)) ? renderVoidPanel() : '';
     var precedingVoidedAnnual = isIssuedView ? null : findUnsupersededVoid(STATE.annualInvoices, function(a){ return a.year===year; });
+    var statCardsHtml = inv.noCredit
+      ? ('<div class="card stat"><div class="stat-label">Entitlement for '+escapeHtml(benefitYearLabel(year+1))+'</div><div class="stat-value">'+fmtMoney(inv.nextYearEntitlement)+'</div></div>'+
+         '<div class="card stat"><div class="stat-label">Total Headcount Charge</div><div class="stat-value">'+fmtMoney(inv.totalHeadcountCharge)+'</div></div>'+
+         '<div class="card stat highlight"><div class="stat-label">Invoice Payable Amount</div><div class="stat-value">'+fmtMoney(inv.invoicePayableAmount)+'</div></div>')
+      : ('<div class="card stat"><div class="stat-label">Total Headcount Charge</div><div class="stat-value">'+fmtMoney(inv.totalHeadcountCharge)+'</div></div>'+
+         '<div class="card stat"><div class="stat-label">Unutilised Benefit</div><div class="stat-value">'+fmtMoney(inv.totalUnutilized)+'</div></div>'+
+         '<div class="card stat"><div class="stat-label">Total Credit Note</div><div class="stat-value">'+fmtMoney(inv.creditNoteAmount)+'</div></div>'+
+         '<div class="card stat"><div class="stat-label">'+(inv.netAmount>=0?'Net Amount Due':'Net Credit Balance')+'</div><div class="stat-value">'+fmtMoney(Math.abs(inv.netAmount))+'</div></div>'+
+         '<div class="card stat highlight"><div class="stat-label">Invoice Payable Amount</div><div class="stat-value">'+fmtMoney(inv.invoicePayableAmount)+'</div></div>');
 
     return ''+
     '<div class="card">'+
@@ -2405,13 +2432,7 @@
         (precedingVoidedAnnual ? (' <span class="tiny" style="color:var(--accent-dark);">&middot; Issuing now will supersede voided invoice '+escapeHtml(precedingVoidedAnnual.invoice_number)+'</span>') : '')+
       '</div>'+
       voidPanel+
-      '<div class="grid-cards">'+
-        '<div class="card stat"><div class="stat-label">Total Headcount Charge</div><div class="stat-value">'+fmtMoney(inv.totalHeadcountCharge)+'</div></div>'+
-        '<div class="card stat"><div class="stat-label">Unutilised Benefit</div><div class="stat-value">'+fmtMoney(inv.totalUnutilized)+'</div></div>'+
-        '<div class="card stat"><div class="stat-label">Total Credit Note</div><div class="stat-value">'+fmtMoney(inv.creditNoteAmount)+'</div></div>'+
-        '<div class="card stat"><div class="stat-label">'+(inv.netAmount>=0?'Net Amount Due':'Net Credit Balance')+'</div><div class="stat-value">'+fmtMoney(Math.abs(inv.netAmount))+'</div></div>'+
-        '<div class="card stat highlight"><div class="stat-label">Invoice Payable Amount</div><div class="stat-value">'+fmtMoney(inv.invoicePayableAmount)+'</div></div>'+
-      '</div>'+
+      '<div class="grid-cards">'+statCardsHtml+'</div>'+
     '</div>'+
     '<div class="card">'+
       '<div class="card-title">Calculation Detail</div>'+
@@ -2455,7 +2476,15 @@
         '<thead><tr><th>Employee</th><th>Termination Date</th><th>Months Actually Employed</th><th>Annual Allocation (billed in full)</th></tr></thead>'+
         '<tbody>'+(inv.terminationsList.length ? inv.terminationsList.map(function(e){ return '<tr><td>'+escapeHtml(e.name)+'</td><td>'+fmtDate(e.date)+'</td><td>'+e.months+' of 12</td><td>'+fmtMoney(e.allocation)+'</td></tr>'; }).join('') : '<tr><td colspan="4" class="muted">No terminations recorded in '+year+'.</td></tr>')+'</tbody></table></div>'+
       '</details>'+
-      '<details style="margin-top:12px;"><summary class="link-btn" style="cursor:pointer;">Unutilised Benefit</summary>'+
+      (inv.noCredit
+        ? ('<details open style="margin-top:12px;"><summary class="link-btn" style="cursor:pointer;">Entitlement for '+escapeHtml(benefitYearLabel(year+1))+' ('+inv.newYearHeadcountList.length+' employees)</summary>'+
+            '<div class="table-wrap" style="margin-top:10px;"><table class="data-table"><tbody>'+
+              '<tr><td>Full annual allocation of every employee as at '+fmtDateDMY(nextBounds.startStr)+'</td><td>'+fmtMoney(inv.nextYearEntitlement)+'</td></tr>'+
+              '<tr><td><strong>Total Entitlement billed (no credit note applies)</strong></td><td><strong>'+fmtMoney(inv.nextYearEntitlement)+'</strong></td></tr>'+
+            '</tbody></table></div>'+
+          '</details>')
+        : '')+
+      '<details style="margin-top:12px;"><summary class="link-btn" style="cursor:pointer;">Unutilised Benefit'+(inv.noCredit?' (for information only - not credited)':'')+'</summary>'+
         '<div class="table-wrap" style="margin-top:10px;"><table class="data-table"><tbody>'+
           '<tr><td>Total Entitlement Pool for '+year+'</td><td>'+fmtMoney(inv.totalEntitlementPool)+'</td></tr>'+
           '<tr><td>Total Approved Claims for '+year+'</td><td>'+fmtMoney(inv.totalApprovedForYear)+'</td></tr>'+
@@ -2467,7 +2496,7 @@
         '<thead><tr><th>Employee</th><th>Entitlement</th><th>Approved Claims</th><th>Unutilised</th><th>Invoice #</th></tr></thead>'+
         '<tbody>'+empRows+'</tbody></table></div>'+
       '</details>'+
-      '<div class="field-hint" style="margin-top:14px;">Credit note balance can be applied to offset next year\'s benefit charges. "Invoice #" traces an employee\'s entitlement figure back to the New Hire / Promotion invoice that actually billed it - a dash means no such invoice exists on record and the full or estimated allocation was used instead.</div>'+
+      '<div class="field-hint" style="margin-top:14px;">'+(inv.noCredit ? 'No credit note applies to this client: the full entitlement for the coming year is billed each year and unutilised benefit is shown for information only. ' : 'Credit note balance can be applied to offset next year\'s benefit charges. ')+'"Invoice #" traces an employee\'s entitlement figure back to the New Hire / Promotion invoice that actually billed it - a dash means no such invoice exists on record and the full or estimated allocation was used instead.</div>'+
     '</div>';
   }
 
@@ -3337,7 +3366,7 @@
       doc.text('Annual Invoice', pageWidth-margin, 16, {align:'right'});
       doc.setFontSize(9);
       doc.setTextColor(120,120,120);
-      doc.text('Headcount Adjustment & Credit Note', pageWidth-margin, 22, {align:'right'});
+      doc.text(inv.noCredit ? 'Entitlement & Headcount Charge' : 'Headcount Adjustment & Credit Note', pageWidth-margin, 22, {align:'right'});
       doc.text('Flex Benefits Portal by Cresco', pageWidth-margin, 28, {align:'right'});
       doc.setDrawColor(accent[0],accent[1],accent[2]);
       doc.setLineWidth(0.8);
@@ -3384,21 +3413,40 @@
       });
       cy = doc.lastAutoTable.finalY + 10;
 
-      sectionHeading('Unutilised Benefit (Credit Note)', cy);
-      doc.autoTable({
-        startY: cy+4, margin:{left:margin, right:margin},
-        body: [
-          ['Total Entitlement Pool for '+year, fmtMoney(inv.totalEntitlementPool)],
-          ['Total Approved Claims for '+year, fmtMoney(inv.totalApprovedForYear)],
-          ['Total Unutilised Amount', fmtMoney(inv.totalUnutilized)]
-        ],
-        theme:'plain', styles:{fontSize:10, cellPadding:1.5},
-        columnStyles:{0:{fontStyle:'bold', cellWidth:110}}
-      });
-      cy = doc.lastAutoTable.finalY + 10;
+      if(inv.noCredit){
+        sectionHeading('Entitlement for '+(year+1), cy);
+        doc.autoTable({
+          startY: cy+4, margin:{left:margin, right:margin},
+          body: [
+            ['Employees as at '+fmtDateDMY(nextBounds.startStr), String(inv.newYearHeadcountList.length)],
+            ['Total Entitlement (full annual allocations)', fmtMoney(inv.nextYearEntitlement)]
+          ],
+          theme:'plain', styles:{fontSize:10, cellPadding:1.5},
+          columnStyles:{0:{fontStyle:'bold', cellWidth:110}}
+        });
+        cy = doc.lastAutoTable.finalY + 10;
+      } else {
+        sectionHeading('Unutilised Benefit (Credit Note)', cy);
+        doc.autoTable({
+          startY: cy+4, margin:{left:margin, right:margin},
+          body: [
+            ['Total Entitlement Pool for '+year, fmtMoney(inv.totalEntitlementPool)],
+            ['Total Approved Claims for '+year, fmtMoney(inv.totalApprovedForYear)],
+            ['Total Unutilised Amount', fmtMoney(inv.totalUnutilized)]
+          ],
+          theme:'plain', styles:{fontSize:10, cellPadding:1.5},
+          columnStyles:{0:{fontStyle:'bold', cellWidth:110}}
+        });
+        cy = doc.lastAutoTable.finalY + 10;
+      }
 
       sectionHeading('Invoice Summary', cy);
-      var annualSummaryBody = [
+      var annualSummaryBody = inv.noCredit ? [
+        ['Entitlement for '+(year+1), fmtMoney(inv.nextYearEntitlement)],
+        ['Base Headcount Charge for '+(year+1), fmtMoney(inv.baseHeadcountCharge)],
+        ['Additional Headcount Charge ('+year+' True-Up)', fmtMoney(inv.additionalCharge)],
+        ['Invoice Payable Amount', fmtMoney(inv.invoicePayableAmount)]
+      ] : [
         ['Additional Headcount Charge', fmtMoney(inv.additionalCharge)],
         ['Base Headcount Charge for '+(year+1), fmtMoney(inv.baseHeadcountCharge)],
         ['Less: Credit Note (Unutilised + Headcount Reduction)', '-'+fmtMoney(inv.creditNoteAmount)],
@@ -3416,7 +3464,7 @@
       });
       cy = doc.lastAutoTable.finalY + 9;
       doc.setFontSize(8); doc.setTextColor(120,120,120);
-      var noteLines = doc.splitTextToSize('Note: Any credit note balance may be applied to offset the following year\'s flex benefit charges.', pageWidth-margin*2);
+      var noteLines = doc.splitTextToSize(inv.noCredit ? 'Note: The full entitlement for the coming year is billed in advance each year. No credit note applies for unutilised benefit.' : 'Note: Any credit note balance may be applied to offset the following year\'s flex benefit charges.', pageWidth-margin*2);
       doc.text(noteLines, margin, cy);
       cy += noteLines.length*4 + 4;
       // Payment Details always belongs on page 1 with the total, right next
@@ -3429,9 +3477,10 @@
       doc.addPage();
       sectionHeading('Headcount as at '+fmtDateDMY(nextBounds.startStr)+' - by Employee', 18);
       doc.setFontSize(9); doc.setTextColor(100,100,100);
-      doc.text('Supporting detail for the base headcount charge above. '+inv.newYearHeadcountList.length+' employee(s) counted.', margin, 24);
+      doc.text('Supporting detail for the '+(inv.noCredit?'entitlement and ':'')+'base headcount charge above. '+inv.newYearHeadcountList.length+' employee(s) counted.', margin, 24);
       if(inv.newYearHeadcountList.length){
         var newYearHcRows = inv.newYearHeadcountList.map(function(e){ return [e.name, fmtMoney(e.allocation)]; });
+        if(inv.noCredit) newYearHcRows.push(['Total Entitlement', fmtMoney(inv.nextYearEntitlement)]);
         doc.autoTable({
           startY: 30, margin:{left:margin, right:margin},
           head:[['Employee','Annual Allocation (SGD)']], body: newYearHcRows,
@@ -3492,18 +3541,20 @@
         doc.text('No terminations recorded in '+year+'.', margin, joinersCy+16);
       }
 
-      doc.addPage();
-      sectionHeading('Unutilised Amount by Employee - '+year, 18);
-      doc.setFontSize(9); doc.setTextColor(100,100,100);
-      doc.text('"Invoice #" traces this figure back to the New Hire/Promotion invoice that billed it - blank means the full or estimated allocation was used.', margin, 24);
-      var empRows = inv.unutilizedByEmployee.map(function(e){
-        return [e.name, fmtMoney(e.allocation), fmtMoney(e.approved), fmtMoney(e.unutilized), e.invoiceNumber||''];
-      });
-      doc.autoTable({
-        startY: 29, margin:{left:margin, right:margin},
-        head:[['Employee','Entitlement (SGD)','Approved Claims (SGD)','Unutilised (SGD)','Invoice #']], body: empRows,
-        theme:'grid', headStyles:{fillColor:[247,247,247], textColor:[60,60,60], fontStyle:'bold', lineColor:accent, lineWidth:0.3}, styles:{fontSize:9, lineColor:[225,225,225]}
-      });
+      if(!inv.noCredit){
+        doc.addPage();
+        sectionHeading('Unutilised Amount by Employee - '+year, 18);
+        doc.setFontSize(9); doc.setTextColor(100,100,100);
+        doc.text('"Invoice #" traces this figure back to the New Hire/Promotion invoice that billed it - blank means the full or estimated allocation was used.', margin, 24);
+        var empRows = inv.unutilizedByEmployee.map(function(e){
+          return [e.name, fmtMoney(e.allocation), fmtMoney(e.approved), fmtMoney(e.unutilized), e.invoiceNumber||''];
+        });
+        doc.autoTable({
+          startY: 29, margin:{left:margin, right:margin},
+          head:[['Employee','Entitlement (SGD)','Approved Claims (SGD)','Unutilised (SGD)','Invoice #']], body: empRows,
+          theme:'grid', headStyles:{fillColor:[247,247,247], textColor:[60,60,60], fontStyle:'bold', lineColor:accent, lineWidth:0.3}, styles:{fontSize:9, lineColor:[225,225,225]}
+        });
+      }
 
       var fileTag = opts.preview ? ('DRAFT-'+year) : String(invoiceNumber).replace(/[^A-Za-z0-9-]/g,'');
       doc.save('flex-benefits-invoice-'+fileTag+'.pdf');
